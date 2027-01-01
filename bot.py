@@ -253,6 +253,20 @@ def setup_indexes():
     )
     users_col.create_index([("expiry", ASCENDING)])
     payments_col.create_index([("user_id", ASCENDING), ("status", ASCENDING)])
+
+    # Migration/repair: terminal payment records must never retain active_key.
+    # Older bot versions could leave stale keys behind, which then block every
+    # future payment through the unique sparse index.
+    payments_col.update_many(
+        {"active_key": {"$exists": True},
+         "status": {"$nin": ["awaiting_screenshot", "pending", "approving"]}},
+        {"$unset": {"active_key": ""}},
+    )
+    payments_col.update_many(
+        {"status": "awaiting_screenshot", "qr_expires_at": {"$lte": now_utc()}},
+        {"$set": {"status": "expired", "updated_at": now_utc()},
+         "$unset": {"active_key": ""}},
+    )
     payments_col.create_index([("active_key", ASCENDING)], unique=True, sparse=True)
     payments_col.create_index([("qr_expires_at", ASCENDING), ("status", ASCENDING)])
     payments_col.create_index([("channel_id", ASCENDING), ("created_at", DESCENDING)])
@@ -335,19 +349,44 @@ def select_plan(call):
         bot.send_message(call.message.chat.id, "This plan is no longer available.")
         return
 
-    # Legacy payment rows may still carry the old per-plan active_key format.
-    # Check all in-flight states as well as relying on the unique key for new rows.
+    # A payment key is unique per user/channel, not per plan. Repair stale
+    # terminal rows before checking for an in-flight request.
+    active_key = f"{call.from_user.id}:{channel_id}"
+    now = now_utc()
+    payments_col.update_many(
+        {"active_key": active_key,
+         "status": {"$nin": ["awaiting_screenshot", "pending", "approving"]}},
+        {"$unset": {"active_key": ""}},
+    )
+    payments_col.update_many(
+        {"active_key": active_key, "status": "awaiting_screenshot",
+         "qr_expires_at": {"$lte": now}},
+        {"$set": {"status": "expired", "updated_at": now},
+         "$unset": {"active_key": ""}},
+    )
+
+    # Check both normal fields and active_key to support legacy payment rows.
     existing_request = payments_col.find_one({
-        "user_id": call.from_user.id,
-        "channel_id": channel_id,
+        "$or": [
+            {"user_id": call.from_user.id, "channel_id": channel_id},
+            {"active_key": active_key},
+        ],
         "status": {"$in": ["awaiting_screenshot", "pending", "approving"]},
     })
     if existing_request:
-        bot.send_message(
-            call.message.chat.id,
-            "A payment for this channel is already in progress. Please wait for admin verification or contact admin.",
-            reply_markup=user_keyboard(channel_id),
-        )
+        status = existing_request.get("status")
+        if status == "awaiting_screenshot":
+            bot.send_message(
+                call.message.chat.id,
+                "A QR payment session is already active for this channel. Please use the existing QR, or wait until its 5-minute timer expires before selecting another plan.",
+                reply_markup=user_keyboard(channel_id),
+            )
+        else:
+            bot.send_message(
+                call.message.chat.id,
+                "Your payment screenshot is already submitted and is waiting for admin verification. Please wait or contact admin.",
+                reply_markup=user_keyboard(channel_id),
+            )
         return
 
     price = channel["plans"][str(duration)]
@@ -356,7 +395,7 @@ def select_plan(call):
     expires = now + timedelta(seconds=PAYMENT_WINDOW_SECONDS)
     payment = {
         "_id": payment_id,
-        "active_key": f"{call.from_user.id}:{channel_id}",
+        "active_key": active_key,
         "user_id": call.from_user.id,
         "username": call.from_user.username,
         "first_name": call.from_user.first_name,
@@ -376,11 +415,21 @@ def select_plan(call):
     try:
         payments_col.insert_one(payment)
     except DuplicateKeyError:
-        bot.send_message(
-            call.message.chat.id,
-            "A payment request for this channel is already active. Please finish it or wait for admin review before creating another.",
-            reply_markup=user_keyboard(channel_id),
-        )
+        # A simultaneous double-tap can win the unique-key race. Re-read the
+        # winner and only show the active-payment message if it really exists.
+        active = payments_col.find_one({
+            "active_key": active_key,
+            "status": {"$in": ["awaiting_screenshot", "pending", "approving"]},
+        })
+        if active:
+            bot.send_message(
+                call.message.chat.id,
+                "A payment for this channel is already in progress. Please use the existing QR or wait for admin verification.",
+                reply_markup=user_keyboard(channel_id),
+            )
+        else:
+            log.exception("Unique payment key conflict without an active payment: %s", active_key)
+            bot.send_message(call.message.chat.id, "Could not start payment because of a database conflict. Please try again shortly or contact admin.")
         return
     except PyMongoError:
         log.exception("Could not create payment session")
